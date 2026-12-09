@@ -3792,7 +3792,7 @@ end
 --- case-sensitive: `NilInstances`, `nilinstances`, and `nilInStaNces` are the
 --- same option. Unknown names are ignored.
 --- @within UniversalSynSaveInstance
---- @field mode string -- What to save. `optimized` saves the most important services (Workspace, Players, Lighting, ReplicatedStorage, StarterGui, and others). `full` saves everything under `game`. `scripts` saves only the top-level parts that contain a [LuaSourceContainer] (a script object). It saves the whole part, not just the script. Any other value saves only `ExtraInstances` (and `Object`, if set). If `Object` is set, `optimized` becomes `full`. ___Default:___ `optimized`
+--- @field mode string -- What to save. `optimized` saves the most important services (Workspace, Players, Lighting, ReplicatedStorage, StarterGui, and others). `full` saves everything under `game`. `scripts` saves only the top-level parts that contain a [LuaSourceContainer] (a script object). It saves the whole part, not just the script. `gui` saves ONLY the interfaces matched by `GuiClasses` (default ScreenGui) from anywhere (StarterGui, PlayerGui, any folder, ReplicatedStorage, Workspace...) and puts them all under StarterGui. Any other value saves only `ExtraInstances` (and `Object`, if set). If `Object` is set, `optimized` becomes `full`. ___Default:___ `optimized`
 --- @field Binary boolean -- Save a binary file (`.rbxl`/`.rbxm`) instead of an XML file (`.rbxlx`/`.rbxmx`). Binary files are smaller and load faster. If the executor cannot write binary data correctly, the script uses XML. Set the old option `XML = true` to force XML. ___Default:___ true
 --- @field CompressionMode string | boolean -- How to compress (make smaller) the binary file: `"zstd"`, `"lz4"`, or `false` for no compression. `true` means `"zstd"`. The old option `DisableCompression = true` means `false`. ___Default:___ `"zstd"`
 --- @field CompressionLevel number -- Compression level for zstd, from -7 to 22. A higher level makes a smaller file but takes longer. This is ignored for lz4 and when compression is off. ___Default:___ 9
@@ -3846,6 +3846,8 @@ end
 --- @field RepairCameraType boolean -- Place exports only: change `workspace.CurrentCamera.CameraType` to `Custom` when it is another type (such as `Scriptable`) so the camera is not stuck in Roblox Studio. You can also set `PreserveCameraType = false` (inverse alias). ___Default:___ false
 --- @field ShutdownWhenDone boolean -- Close the game after a successful save. ___Default:___ false
 --- @field __DEBUG_MODE boolean | ((...any) -> ()) -- Print debug warnings for unusual cases. If you pass a function, the script uses it instead of `warn`. ___Default:___ false
+--- @field GuiClasses {string} -- `gui` mode only: class names to collect (matched with IsA, so `LayerCollector` matches every gui type). Collected guis are not searched inside for more guis. ___Default:___ {ScreenGui}
+--- @field GuiDedupe boolean -- `gui` mode only: skip a gui found under Players when StarterGui already has one with the same class and name. ___Default:___ true
 
 --- @interface OptionsAliases
 --- @within UniversalSynSaveInstance
@@ -3993,7 +3995,9 @@ local function synsaveinstance(...)
 	local StatusText
 
 	local OPTIONS = {
-		mode = "optimized",
+		mode = "gui", -- "gui" = only copy interfaces (see GuiClasses); use "optimized"/"full"/"scripts" for the old behavior
+		GuiClasses = { "ScreenGui" }, -- class names (matched with IsA). { "LayerCollector" } = ScreenGui + BillboardGui + SurfaceGui + AdGui
+		GuiDedupe = true, -- skip a PlayerGui copy when StarterGui already has a gui with the same class+name
 		Binary = true,
 		CompressionMode = "zstd",
 		CompressionLevel = 3,
@@ -4499,6 +4503,7 @@ local function synsaveinstance(...)
 
 	local SharedBinaryStrings = OPTIONS.SharedBinaryStrings
 
+	local GUI_MODE
 	local ToSaveList, ldecompile, placename, elapse_t, SaveNotCreatableWillBeEnabled, RecoveredScripts, FlattenedInfo, ChangesMade
 
 	if OPTIONS.ReadMe then
@@ -4625,6 +4630,7 @@ local function synsaveinstance(...)
 
 	do
 		local mode = string.lower(OPTIONS.mode)
+		GUI_MODE = mode == "gui"
 		local tmp = table.clone(OPTIONS.ExtraInstances)
 
 		if Object then
@@ -4689,7 +4695,7 @@ local function synsaveinstance(...)
 			if IsModel then
 				placename = sanitizeFileName("model " .. PlaceName .. " " .. (Object or tmp[1] or game):GetFullName())
 			else
-				placename = sanitizeFileName("place " .. PlaceName)
+				placename = sanitizeFileName((GUI_MODE and "gui " or "place ") .. PlaceName)
 			end
 		end
 
@@ -4812,6 +4818,11 @@ local function synsaveinstance(...)
 	local IsolatePlayers = OPTIONS.IsolatePlayers
 	local IsolateStarterPlayer = OPTIONS.IsolateStarterPlayer
 	local NilInstances = OPTIONS.NilInstances
+	local GuiScanNil = false
+	if GUI_MODE then
+		GuiScanNil = (NilInstances and global_container.getnilinstances) and true or false
+		NilInstances = false -- the generic "Nil Instances" folder would save everything, not only guis
+	end
 
 	if IsolatePlayers and IsolateLocalPlayer then
 		IsolateLocalPlayer = false
@@ -6521,6 +6532,75 @@ local function synsaveinstance(...)
 			end)
 		end
 
+		if GUI_MODE then
+			local classes = OPTIONS.GuiClasses
+			if type(classes) == "string" then
+				classes = { classes }
+			end
+			local function isGui(inst)
+				for _, className in classes do
+					if inst:IsA(className) then
+						return true
+					end
+				end
+				return false
+			end
+
+			local guis, seen, starterKeys = {}, {}, {}
+			local function scan(root, origin)
+				local stack, size = { root }, 1
+				while size > 0 do
+					local inst = stack[size]
+					stack[size] = nil
+					size -= 1
+					yieldIfDue()
+
+					if isGui(inst) then
+						if not seen[inst] then
+							seen[inst] = true
+							local key = inst.ClassName .. "\0" .. inst.Name
+							if origin == "starter" then
+								starterKeys[key] = true
+							end
+							if not (origin == "players" and OPTIONS.GuiDedupe and starterKeys[key]) then
+								guis[#guis + 1] = inst
+							end
+						end
+					else
+						local override = InstancesOverrides[inst]
+						local kids = override and override.__Children or inst:GetChildren()
+						for _, child in kids do
+							size += 1
+							stack[size] = child
+						end
+					end
+				end
+			end
+
+			local starterGui, players = service.StarterGui, service.Players
+			-- order matters: StarterGui first so GuiDedupe can compare PlayerGui copies against it
+			scan(starterGui, "starter")
+			scan(players, "players")
+			for _, child in game:GetChildren() do
+				local cn = child.ClassName
+				if child ~= starterGui and child ~= players and cn ~= "CoreGui" and cn ~= "CorePackages" then
+					scan(child, "other")
+				end
+			end
+			if GuiScanNil then
+				for _, inst in global_container.getnilinstances() do
+					if not inst:IsA("ServiceProvider") then
+						scan(inst, "nil")
+					end
+				end
+			end
+
+			register_extra("StarterGui", guis, nil, "StarterGui")
+			if ChangesMade then
+				table.insert(ChangesMade, "GUI mode: " .. #guis .. " interface(s) collected and placed under StarterGui")
+			end
+		end
+
 		-- One collect over the main roots plus every extra's roots.
 		local allRoots = table.clone(ToSaveList)
 		for _, extra in pendingExtras do
@@ -6879,6 +6959,12 @@ local function synsaveinstance(...)
 			end
 			if ps then
 				walk(ps)
+			end
+			if GUI_MODE then
+				local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+				if pg then
+					walk(pg) -- remember the live gui tree before the kick tears it down
+				end
 			end
 
 			kickSnapshot[LocalPlayer] = cached
